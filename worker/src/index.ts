@@ -525,11 +525,15 @@ export class MyMCP extends McpAgent {
 		this.server.tool(
 			"book_and_request_sms",
 			{
-				court: z.string().describe("Court name"),
-				time: z.string().describe("Time slot"),
-				date: z.string().describe("Date in YYYY-MM-DD format")
+				court: z.string().optional().describe("Court name (default: Crocker Amazon Court 2)"),
+				time: z.string().optional().describe("Time slot (default: 7:30 PM PT)"),
+				date: z.string().optional().describe("Date in YYYY-MM-DD, or 'next monday'/'following monday' (default: next Monday PT)")
 			},
 			async ({ court, time, date }, extra) => {
+				const targetCourt = court || 'Crocker Amazon Court 2';
+				const requestedTime = this.normalizeTimeLabel(time || '7:30 PM');
+				const correctedDate = this.getCorrectDate(date);
+
 				// auth check!
 				const user = await this.authenticateUser(extra);
 				if (!user) {
@@ -575,16 +579,26 @@ export class MyMCP extends McpAgent {
 					await page.waitForTimeout(3000);
 					
 					console.log('3. Going to court...');
-					await page.waitForSelector(`text=${court}`, { timeout: 10000 });
-					await page.getByText(court).click();
+					const courtCandidates = this.getCourtSearchCandidates(targetCourt);
+					let selectedLabel: string | null = null;
+					for (const label of courtCandidates) {
+						try {
+							const locator = page.getByText(label, { exact: false }).first();
+							await locator.click({ timeout: 2000 });
+							selectedLabel = label;
+							break;
+						} catch {}
+					}
+					if (!selectedLabel) {
+						throw new Error(`Could not find court label for: ${targetCourt}`);
+					}
 					await page.waitForTimeout(2000);
 					
 					console.log('4. Selecting date...');
-					const bookDate = new Date(date);
-					const today = new Date();
-					today.setFullYear(2025);
+					const bookDate = new Date(correctedDate);
+					const pacificToday = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
 					const targetDay = bookDate.getDate();
-					const nextMonth = bookDate.getMonth() !== today.getMonth();
+					const nextMonth = bookDate.getMonth() !== pacificToday.getMonth() || bookDate.getFullYear() !== pacificToday.getFullYear();
 
 					console.log('Clicking date input...');
 					await page.locator('input').click();
@@ -607,21 +621,17 @@ export class MyMCP extends McpAgent {
 					await page.waitForSelector('text=/(\\d:)|(No free)/', { timeout: 8000 });
 					const times = await page.getByText('Tennis').first().evaluate((el: HTMLElement) => (el.parentElement as HTMLElement).innerText);
 					
-					let normalizedTime = time;
-					if (time.toLowerCase().includes('pm') || time.toLowerCase().includes('am')) {
-						if (!time.includes(':')) {
-							normalizedTime = time.replace(/(\d+)(pm|am)/i, '$1:00 $2').toUpperCase();
-						}
-					}
+					const availableTimes = times.split('\n').filter((slot: string) => slot.includes(':'));
+					const matchedTime = availableTimes.find((slot: string) => this.timeMatchesRequested(slot, requestedTime));
 					
-					console.log(`Looking for time: ${normalizedTime} in available times: ${times.replace(/\n/g, ', ')}`);
+					console.log(`Looking for time: ${requestedTime} in available times: ${times.replace(/\n/g, ', ')}`);
 					
-					if (!times.includes(normalizedTime)) {
-						throw new Error(`${normalizedTime} not available. Available: ${times.replace(/\n/g, ', ')}`);
+					if (!matchedTime) {
+						throw new Error(`${requestedTime} not available. Available: ${times.replace(/\n/g, ', ')}`);
 					}
 					
 					console.log('6. Booking time...');
-					await page.getByText(normalizedTime).click();
+					await page.getByText(matchedTime).click();
 					
 					console.log('7. Setting duration...');
 					await page.locator(`xpath=//label[text()='Duration']/following-sibling::button`).click();
@@ -642,7 +652,7 @@ export class MyMCP extends McpAgent {
 					console.log('✅ SMS verification step reached!');
 					
 					// Store pending booking details for later retrieval
-					await this.storePendingBooking(user.id, court, normalizedTime, date);
+					await this.storePendingBooking(user.id, targetCourt, matchedTime, correctedDate);
 					
 					return {
 						content: [{
@@ -650,9 +660,9 @@ export class MyMCP extends McpAgent {
 							text: `SMS code requested! 
 
 							- Authenticated as: ${user.email}
-							- Court: ${court}
-							- Time: ${normalizedTime}
-							- Date: ${date}
+							- Court: ${targetCourt}
+							- Time: ${matchedTime}
+							- Date: ${correctedDate}
 
 							An SMS verification code has been sent to your phone.
 

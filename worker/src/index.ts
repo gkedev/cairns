@@ -241,31 +241,94 @@ export class MyMCP extends McpAgent {
 		console.log(`${email}:${date.getMonth() + 1}/${date.getDate()},${date.getHours()}:${date.getMinutes()}:${date.getSeconds()} - ${str}`);
 	}
 
+	private getNextMondayPacificDateISO(): string {
+		const pacificNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+		const dayOfWeek = pacificNow.getDay(); // 0=Sun..6=Sat
+		let daysUntilMonday = (8 - dayOfWeek) % 7;
+		if (daysUntilMonday === 0) daysUntilMonday = 7;
+
+		const nextMonday = new Date(pacificNow);
+		nextMonday.setDate(pacificNow.getDate() + daysUntilMonday);
+		return nextMonday.toISOString().split('T')[0];
+	}
+
+	private normalizeTimeLabel(raw?: string): string {
+		if (!raw) return '7:30 PM';
+		const cleaned = raw.trim().toLowerCase().replace(/\./g, '').replace(/\s+/g, '');
+
+		const m12 = cleaned.match(/^(\d{1,2})(?::(\d{2}))?(am|pm)$/);
+		if (m12) {
+			const hour = String(parseInt(m12[1], 10));
+			const minute = m12[2] ?? '00';
+			const ampm = m12[3].toUpperCase();
+			return `${hour}:${minute} ${ampm}`;
+		}
+
+		const m24 = cleaned.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+		if (m24) {
+			let hour24 = parseInt(m24[1], 10);
+			const minute = m24[2];
+			const ampm = hour24 >= 12 ? 'PM' : 'AM';
+			hour24 = hour24 % 12;
+			if (hour24 === 0) hour24 = 12;
+			return `${hour24}:${minute} ${ampm}`;
+		}
+
+		return raw.trim();
+	}
+
+	private timeMatchesRequested(slot: string, requested: string): boolean {
+		return this.normalizeTimeLabel(slot) === this.normalizeTimeLabel(requested);
+	}
+
+	private getCourtSearchCandidates(courtInput: string): string[] {
+		const base = courtInput.trim();
+		const candidates = [base];
+
+		if (/crocker\s*amazon/i.test(base)) {
+			candidates.push(
+				'Crocker Amazon Court 2',
+				'Crocker Amazon - Court 2',
+				'Crocker Amazon #2',
+				'Crocker Amazon',
+				'Court 2',
+			);
+		}
+
+		if (/court\s*2/i.test(base)) {
+			candidates.push('Court 2');
+		}
+
+		return [...new Set(candidates)];
+	}
+
 	private getCorrectDate(dateInput?: string): string {
-		const today = new Date();
-		today.setFullYear(2025);
-		
 		if (!dateInput) {
-			const tomorrow = new Date(today);
-			tomorrow.setDate(today.getDate() + 1);
+			return this.getNextMondayPacificDateISO();
+		}
+
+		const value = dateInput.trim().toLowerCase();
+		const pacificNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+
+		if (value === 'today') {
+			return pacificNow.toISOString().split('T')[0];
+		}
+
+		if (value === 'tomorrow') {
+			const tomorrow = new Date(pacificNow);
+			tomorrow.setDate(pacificNow.getDate() + 1);
 			return tomorrow.toISOString().split('T')[0];
 		}
-		
-		if (dateInput.toLowerCase() === 'today') {
-			return today.toISOString().split('T')[0];
+
+		if (value === 'next monday' || value === 'following monday' || value === 'monday') {
+			return this.getNextMondayPacificDateISO();
 		}
-		
-		if (dateInput.toLowerCase() === 'tomorrow') {
-			const tomorrow = new Date(today);
-			tomorrow.setDate(today.getDate() + 1);
-			return tomorrow.toISOString().split('T')[0];
-		}
-		
+
 		const providedDate = new Date(dateInput);
-		if (providedDate.getFullYear() < 2025) {
-			providedDate.setFullYear(2025);
+		if (isNaN(providedDate.getTime())) {
+			return this.getNextMondayPacificDateISO();
 		}
-		
+
 		return providedDate.toISOString().split('T')[0];
 	}
 
@@ -304,12 +367,13 @@ export class MyMCP extends McpAgent {
 		this.server.tool(
 			"check_tennis_courts",
 			{
-				date: z.string().optional().describe("Date in YYYY-MM-DD format, 'today', 'tomorrow', or leave empty for tomorrow"),
-				court: z.string().optional().describe("Specific court name (DuPont, McLaren, Alice Marble, etc.)"),
-				time: z.string().optional().describe("Preferred time (e.g., '8:00 AM')"),
+				date: z.string().optional().describe("Date in YYYY-MM-DD, or 'next monday'/'following monday' (default: next Monday PT)"),
+				court: z.string().optional().describe("Court name (default: Crocker Amazon Court 2)"),
+				time: z.string().optional().describe("Preferred time (default: 7:30 PM PT)"),
 			},
 			async ({ date, court, time }) => {
 				const correctedDate = this.getCorrectDate(date);
+				const requestedTime = this.normalizeTimeLabel(time || '7:30 PM');
 				
 				try {
 					console.log('Starting check_tennis_courts...');
@@ -331,19 +395,32 @@ export class MyMCP extends McpAgent {
 					await page.goto("https://www.rec.us/sfrecpark");
 		
 					// Use the requested court or default to DuPont
-					const targetCourt = court || 'DuPont';
+					const targetCourt = court || 'Crocker Amazon Court 2';
 					let availability = null;
 		
 					try {
 						// Navigate to the specific court page
-						await page.getByText(targetCourt).click();
+						const courtCandidates = this.getCourtSearchCandidates(targetCourt);
+							let selectedLabel: string | null = null;
+
+							for (const label of courtCandidates) {
+								try {
+									const locator = page.getByText(label, { exact: false }).first();
+									await locator.click({ timeout: 2000 });
+									selectedLabel = label;
+									break;
+								} catch {}
+							}
+
+							if (!selectedLabel) {
+								throw new Error(`Could not find court label for: ${targetCourt}`);
+							}
 						await page.waitForSelector('text=Court Reservations', { timeout: 5000 });
 		
 						// Handle date navigation
 						const targetDate = new Date(correctedDate);
-						const today = new Date();
-						today.setFullYear(2025);
-						const nextMonth = targetDate.getMonth() !== today.getMonth();
+							const pacificToday = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+							const nextMonth = targetDate.getMonth() !== pacificToday.getMonth() || targetDate.getFullYear() !== pacificToday.getFullYear();
 		
 						// Open date picker
 						await page.locator('input').click();
@@ -369,7 +446,7 @@ export class MyMCP extends McpAgent {
 							court: targetCourt,
 							date: correctedDate,
 							availableTimes: availableTimes,
-							requestedTimeAvailable: time ? availableTimes.some((slot: string) => slot.includes(time)) : null,
+							requestedTimeAvailable: availableTimes.some((slot: string) => this.timeMatchesRequested(slot, requestedTime)),
 							totalSlots: availableTimes.length
 						};
 		
@@ -401,7 +478,7 @@ export class MyMCP extends McpAgent {
 								Court: ${availability.court}
 								Date: ${correctedDate}
 								Available times: ${availability.availableTimes.length > 0 ? availability.availableTimes.join(', ') : 'None available'}
-								Requested time: ${time || 'None specified'}
+								Requested time: ${requestedTime}
 								Requested time available: ${availability.requestedTimeAvailable}
 								
 								${availability.error ? `Error occurred: ${availability.error}` : ''}
@@ -421,7 +498,7 @@ export class MyMCP extends McpAgent {
 						} else if (availability.totalSlots === 0) {
 							responseText = `No time slots are available at ${targetCourt} on ${correctedDate}.`;
 						} else {
-							responseText = `${targetCourt} has ${availability.totalSlots} available time slots on ${correctedDate}: ${availability.availableTimes.join(', ')}.${time && availability.requestedTimeAvailable ? ` Your requested time of ${time} is available!` : time && !availability.requestedTimeAvailable ? ` Unfortunately, your requested time of ${time} is not available.` : ''}`;
+							responseText = `${targetCourt} has ${availability.totalSlots} available time slots on ${correctedDate}: ${availability.availableTimes.join(', ')}.${availability.requestedTimeAvailable ? ` Your requested time of ${requestedTime} is available!` : ` Unfortunately, your requested time of ${requestedTime} is not available.`}`;
 						}
 					}
 		
